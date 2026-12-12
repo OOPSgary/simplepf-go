@@ -15,8 +15,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
+	"time"
 )
+
+const (
+	tcpDialTimeout      = 10 * time.Second
+	tcpKeepAlivePeriod  = 30 * time.Second
+	tcpHalfCloseTimeout = 5 * time.Second
+)
+
+var udpIdleTimeout = 60 * time.Second
 
 var outboundIP = flag.String("o", "::", "outboundip")
 var multipathTCP = flag.Bool("m", false, "mptcp")
@@ -80,12 +90,12 @@ func (l *serviceList) Set(value string) error {
 	return nil
 }
 func (l serviceList) Run() error {
-	for i := range l {
-		go func() {
-			if err := l[i].Serve(); err != nil {
+	for _, svc := range l {
+		go func(s *service) {
+			if err := s.Serve(); err != nil {
 				fmt.Println(err)
 			}
-		}()
+		}(svc)
 	}
 	return nil
 }
@@ -189,10 +199,28 @@ func (s *service) ServeUDP() error {
 	return nil
 }
 
+type udpSession struct {
+	conn       *net.UDPConn
+	lastActive atomic.Int64
+}
+
+func (u *udpSession) touch() {
+	u.lastActive.Store(time.Now().UnixNano())
+}
+
 func (s *service) handleUDP(conn *net.UDPConn) {
-	buffer := make([]byte, 4096)
-	sessionMap := make(map[string]*net.UDPConn)
-	var sessionMutex sync.Mutex
+	buffer := make([]byte, 65535)
+	sessionMap := make(map[string]*udpSession)
+	var sessionMutex sync.RWMutex
+
+	removeSession := func(key string, target *udpSession) {
+		sessionMutex.Lock()
+		if sessionMap[key] == target {
+			delete(sessionMap, key)
+		}
+		sessionMutex.Unlock()
+		target.conn.Close()
+	}
 
 	for {
 		n, remoteAddr, err := conn.ReadFromUDP(buffer)
@@ -204,94 +232,155 @@ func (s *service) handleUDP(conn *net.UDPConn) {
 			continue
 		}
 
-		// Copy data to avoid race: buffer will be overwritten by next ReadFromUDP
+		key := remoteAddr.String()
+		sessionMutex.RLock()
+		session, exists := sessionMap[key]
+		sessionMutex.RUnlock()
+
+		// Hot path: forward directly without per-packet allocation or goroutine spawn.
+		if exists {
+			session.touch()
+			if _, err := session.conn.Write(buffer[:n]); err != nil {
+				fmt.Printf("Error sending to target: %v\n", err)
+				removeSession(key, session)
+			}
+			continue
+		}
+
+		// Cold path: copy payload once and establish upstream session asynchronously.
 		data := make([]byte, n)
 		copy(data, buffer[:n])
 
-		go func(data []byte, remoteAddr *net.UDPAddr) {
-			sessionMutex.Lock()
-			session, exists := sessionMap[remoteAddr.String()]
-			if !exists {
-				// Still holding lock to prevent duplicate session creation
-				targetAddr := s.TargetAddress[rand.Intn(len(s.TargetAddress))]
-				sessionMutex.Unlock()
-
-				dialer := &net.Dialer{
-					LocalAddr: &net.UDPAddr{
-						IP: net.ParseIP(*outboundIP),
-					},
-				}
-				remoteConn, err := dialer.Dial("udp", targetAddr)
-				if err != nil {
-					fmt.Printf("Failed to dial target %s: %v\n", targetAddr, err)
-					return
-				}
-				newSession := remoteConn.(*net.UDPConn)
-
-				sessionMutex.Lock()
-				// Double-check: another goroutine may have created it
-				if existing, ok := sessionMap[remoteAddr.String()]; ok {
-					sessionMutex.Unlock()
-					newSession.Close()
-					session = existing
-				} else {
-					sessionMap[remoteAddr.String()] = newSession
-					sessionMutex.Unlock()
-					session = newSession
-
-					fmt.Printf("UDP %s<>%s<>%s\n", remoteAddr, remoteConn.LocalAddr(), targetAddr)
-
-					// Read response from target and forward back to client
-					go func(session *net.UDPConn, remoteAddr *net.UDPAddr) {
-						respBuffer := make([]byte, 4096)
-						for {
-							n, err := session.Read(respBuffer)
-							if err != nil {
-								if !errors.Is(err, net.ErrClosed) {
-									fmt.Printf("Error reading from target: %v\n", err)
-								}
-								sessionMutex.Lock()
-								delete(sessionMap, remoteAddr.String())
-								sessionMutex.Unlock()
-								session.Close()
-								return
-							}
-							_, err = conn.WriteToUDP(respBuffer[:n], remoteAddr)
-							if err != nil {
-								fmt.Printf("Error writing back to client: %v\n", err)
-								return
-							}
-						}
-					}(session, remoteAddr)
-				}
-			} else {
-				sessionMutex.Unlock()
+		go func(data []byte, remoteAddr *net.UDPAddr, key string) {
+			targetAddr := s.TargetAddress[rand.Intn(len(s.TargetAddress))]
+			dialer := &net.Dialer{
+				LocalAddr: &net.UDPAddr{
+					IP: net.ParseIP(*outboundIP),
+				},
 			}
-
-			// Send data to target
-			_, err := session.Write(data)
+			remoteConn, err := dialer.Dial("udp", targetAddr)
 			if err != nil {
-				fmt.Printf("Error sending to target: %v\n", err)
-				sessionMutex.Lock()
-				delete(sessionMap, remoteAddr.String())
-				sessionMutex.Unlock()
-				session.Close()
+				fmt.Printf("Failed to dial target %s: %v\n", targetAddr, err)
+				return
 			}
-		}(data, remoteAddr)
+			newSession := &udpSession{conn: remoteConn.(*net.UDPConn)}
+			newSession.touch()
+
+			sessionMutex.Lock()
+			if existing, ok := sessionMap[key]; ok {
+				sessionMutex.Unlock()
+				newSession.conn.Close()
+				session = existing
+			} else {
+				sessionMap[key] = newSession
+				sessionMutex.Unlock()
+				session = newSession
+
+				fmt.Printf("UDP %s<>%s<>%s\n", remoteAddr, remoteConn.LocalAddr(), targetAddr)
+
+				// Read response from target and forward back to client until idle timeout or error.
+				go func(sess *udpSession, clientAddr *net.UDPAddr, key string) {
+					defer removeSession(key, sess)
+					respBuffer := make([]byte, 65535)
+					for {
+						_ = sess.conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+						rn, err := sess.conn.Read(respBuffer)
+						if err != nil {
+							var ne net.Error
+							if errors.As(err, &ne) && ne.Timeout() {
+								if time.Since(time.Unix(0, sess.lastActive.Load())) < udpIdleTimeout {
+									continue
+								}
+								return
+							}
+							if !errors.Is(err, net.ErrClosed) {
+								fmt.Printf("Error reading from target: %v\n", err)
+							}
+							return
+						}
+						sess.touch()
+						if _, err = conn.WriteToUDP(respBuffer[:rn], clientAddr); err != nil {
+							if !errors.Is(err, net.ErrClosed) {
+								fmt.Printf("Error writing back to client: %v\n", err)
+							}
+							return
+						}
+					}
+				}(session, remoteAddr, key)
+			}
+
+			session.touch()
+			if _, err := session.conn.Write(data); err != nil {
+				fmt.Printf("Error sending to target: %v\n", err)
+				removeSession(key, session)
+			}
+		}(data, remoteAddr, key)
 	}
+}
+
+func tuneTCPConn(c net.Conn) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetKeepAlive(true)
+	_ = tc.SetKeepAlivePeriod(tcpKeepAlivePeriod)
+}
+
+func closeWrite(c net.Conn) bool {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		return true
+	}
+	return false
+}
+
+// relayTCP copies traffic bidirectionally between a and b.
+// Passing raw *net.TCPConn on both sides allows Go's io.Copy on Linux to use
+// kernel-to-kernel splice(2) zero-copy instead of user-space read/write loops.
+func relayTCP(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(a, b)
+		if closeWrite(a) {
+			_ = a.SetReadDeadline(time.Now().Add(tcpHalfCloseTimeout))
+		} else {
+			_ = a.Close()
+		}
+	}()
+	_, _ = io.Copy(b, a)
+	if closeWrite(b) {
+		_ = b.SetReadDeadline(time.Now().Add(tcpHalfCloseTimeout))
+	} else {
+		_ = b.Close()
+	}
+	wg.Wait()
 }
 
 func (s *service) handleTCP(conn net.Conn) {
 	defer conn.Close()
+	tuneTCPConn(conn)
+
+	clientAddr := conn.RemoteAddr()
+	localAddr := conn.LocalAddr()
+	rawConn := conn
 	if *proxyIn {
-		pc, err := readProxyV2(conn)
+		pc, err := readProxyV2(rawConn)
 		if err != nil {
-			fmt.Printf("TCP %s rejected: %v\n", conn.RemoteAddr(), err)
+			fmt.Printf("TCP %s rejected: %v\n", rawConn.RemoteAddr(), err)
 			return
 		}
-		conn = pc
+		clientAddr = pc.RemoteAddr()
+		localAddr = pc.LocalAddr()
+		rawConn = unwrapConn(pc)
 	}
+
 	dialer := &net.Dialer{
+		Timeout:   tcpDialTimeout,
+		KeepAlive: tcpKeepAlivePeriod,
 		LocalAddr: &net.TCPAddr{
 			IP: net.ParseIP(*outboundIP),
 		},
@@ -305,22 +394,18 @@ func (s *service) handleTCP(conn net.Conn) {
 		return
 	}
 	defer remote.Close()
+	tuneTCPConn(remote)
 
 	if *proxyOut {
-		if _, err := remote.Write(buildProxyV2(conn.RemoteAddr(), conn.LocalAddr())); err != nil {
+		if _, err := remote.Write(buildProxyV2(clientAddr, localAddr)); err != nil {
 			fmt.Printf("Failed to send PROXY v2 header to %s: %v\n", remote.RemoteAddr(), err)
 			return
 		}
 	}
 
-	fmt.Printf("TCP %s<>%s<>%s\n", conn.RemoteAddr(), conn.LocalAddr(), remote.RemoteAddr())
+	fmt.Printf("TCP %s<>%s<>%s\n", clientAddr, localAddr, remote.RemoteAddr())
 	if *multipathTCP {
 		fmt.Println((remote.(*net.TCPConn)).MultipathTCP())
 	}
-	go func(conn, remote net.Conn) {
-		io.Copy(conn, remote)
-		conn.Close()
-		remote.Close()
-	}(conn, remote)
-	io.Copy(remote, conn)
+	relayTCP(rawConn, remote)
 }

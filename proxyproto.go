@@ -39,6 +39,20 @@ type ppConn struct {
 
 func (c *ppConn) RemoteAddr() net.Addr { return c.remote }
 func (c *ppConn) LocalAddr() net.Addr  { return c.local }
+func (c *ppConn) Unwrap() net.Conn     { return c.Conn }
+
+// unwrapConn peels wrapper layers (such as *ppConn) to recover the underlying
+// net.Conn (typically *net.TCPConn) so io.Copy can use Linux splice(2) zero-copy.
+func unwrapConn(c net.Conn) net.Conn {
+	type unwrapper interface{ Unwrap() net.Conn }
+	for {
+		u, ok := c.(unwrapper)
+		if !ok {
+			return c
+		}
+		c = u.Unwrap()
+	}
+}
 
 // readProxyV2 reads exactly one PROXY v2 header from conn (no over-read) and
 // returns a conn whose RemoteAddr/LocalAddr reflect the header. A LOCAL command
